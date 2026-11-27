@@ -12,9 +12,11 @@
 // Speed comes from three places, all inside the same exact rule:
 //   1. every distinct line is interned once to a small integer id, so the
 //      search compares integers instead of re-scanning strings;
-//   2. the search keeps only one Int32Array per edit distance d (the x
-//      reached on each diagonal after its snake), with no object allocated
-//      per step, and the edit script is rebuilt by walking those arrays
+//   2. the search keeps only one Int32Array per edit distance d (the
+//      counted lines each diagonal reaches after its snake, stored as
+//      X + 1 so a fresh array's 0 already means "no path"), with no
+//      object allocated per step and one row value read per diagonal,
+//      and the edit script is rebuilt by walking those arrays
 //      backwards instead of carrying a linked history forwards;
 //   3. the patch is rendered straight from the interned ids, one string
 //      push per output line, with no intermediate token arrays.
@@ -71,127 +73,158 @@ function intern(oldText, newText) {
 
 /**
  * The edit runs of a[a0..a1) into b[b0..b1): [{ kind, count }] in order,
- * by the rule in the header. The forward pass stores, for each edit distance
- * d, the x each diagonal reaches after its snake; the script is then rebuilt
- * by walking those arrays backwards, re-applying the same choice (deletion
- * on a tie) at every step.
+ * by the rule in the header. Positions are counted lines: X old lines and
+ * Y new lines consumed, so X runs 0..N and Y 0..M on diagonal k = X - Y.
+ * The forward pass stores, for each edit distance d, the X + 1 each
+ * diagonal reaches after its snake (0 marks a diagonal with no path; a
+ * fresh array is already 0, so no fill pass is needed); the script is then
+ * rebuilt by walking those arrays backwards, re-applying the same choice
+ * (deletion on a tie, with the same end-of-text guards) at every step.
+ * The middle diagonals share a row value — the deletion source of k is
+ * the insertion source of k - 2 — so it is carried forward and only one
+ * row value is read per diagonal.
  */
 function myersRuns(a, b, a0, a1, b0, b1) {
   const N = a1 - a0;
   const M = b1 - b0;
   if (N === 0 && M === 0) return [];
-  // Vs[d] is the Int32Array of x after the snake for diagonals -d..d at
-  // distance d, index k + d; -2 marks a diagonal with no path.
   const Vs = [];
   const v0 = new Int32Array(1);
-  let x = -1;
-  let y = -1;
-  while (x + 1 < N && y + 1 < M && a[a0 + x + 1] === b[b0 + y + 1]) {
-    x++;
-    y++;
+  let X = 0;
+  let Y = 0;
+  while (X < N && Y < M && a[a0 + X] === b[b0 + Y]) {
+    X++;
+    Y++;
   }
-  v0[0] = x;
+  v0[0] = X + 1;
   Vs.push(v0);
   let d = 0;
   let k = 0;
-  if (x + 1 >= N && y + 1 >= M) return backtrack(Vs, 0, 0, x, N, M);
+  if (X >= N && Y >= M) return backtrack(Vs, 0, 0, X, N, M);
   for (d = 1; d <= N + M; d++) {
     const vd = new Int32Array(2 * d + 1);
-    vd.fill(-2);
     const prev = Vs[d - 1];
     const plen = prev.length;
     let done = false;
-    for (k = -d; k <= d; k += 2) {
-      // Deletion candidate: one old line past diagonal k - 1's point.
-      // Insertion candidate: one new line past diagonal k + 1's point.
-      let xDel = -2;
-      let xIns = -2;
-      const ri = k + d - 2;
-      if (ri >= 0 && ri < plen) {
-        const rp = prev[ri];
-        if (rp !== -2 && rp + 1 < N) xDel = rp + 1;
+    // k = -d: only an insertion, from diagonal -d + 1's point prev[0].
+    {
+      const sIns = prev[0];
+      if (sIns !== 0 && sIns + d <= M + 1) {
+        let xx = sIns - 1;
+        let yy = xx + d;
+        while (xx < N && yy < M && a[a0 + xx] === b[b0 + yy]) {
+          xx++;
+          yy++;
+        }
+        vd[0] = xx + 1;
+        if (xx >= N && yy >= M) {
+          Vs.push(vd);
+          return backtrack(Vs, d, -d, xx, N, M);
+        }
       }
-      const ai = k + d;
-      if (ai >= 0 && ai < plen) {
-        const ap = prev[ai];
-        if (ap !== -2 && ap - k < M) xIns = ap;
+    }
+    // Middle diagonals, k = -d + 2 .. d - 2.
+    let rp = prev[0];
+    let ap = prev[2];
+    let ai = 2;
+    for (k = -d + 2; k <= d - 2; k += 2) {
+      // Deletion: one old line past diagonal k - 1's point. Insertion:
+      // one new line past diagonal k + 1's point. Deletion wins a tie.
+      const hasDel = rp !== 0 && rp <= N;
+      const hasIns = ap !== 0 && ap - k <= M + 1;
+      if (!hasDel && !hasIns) {
+        rp = ap;
+        ai += 2;
+        ap = ai < plen ? prev[ai] : 0;
+        continue;
       }
-      if (xDel === -2 && xIns === -2) continue;
       let xx;
-      if (xDel >= xIns) xx = xDel;
-      else xx = xIns;
+      if (hasDel && (!hasIns || rp + 1 >= ap)) xx = rp;
+      else xx = ap - 1;
       let yy = xx - k;
-      let i = a0 + xx + 1;
-      let j = b0 + yy + 1;
-      while (xx + 1 < N && yy + 1 < M && a[i] === b[j]) {
+      while (xx < N && yy < M && a[a0 + xx] === b[b0 + yy]) {
         xx++;
         yy++;
-        i++;
-        j++;
       }
-      vd[k + d] = xx;
-      if (xx + 1 >= N && yy + 1 >= M) {
+      vd[k + d] = xx + 1;
+      if (xx >= N && yy >= M) {
         done = true;
         break;
+      }
+      rp = ap;
+      ai += 2;
+      ap = ai < plen ? prev[ai] : 0;
+    }
+    if (!done) {
+      // k = d: only a deletion, from diagonal d - 1's point prev[2d - 2].
+      const sDel = prev[2 * d - 2];
+      if (sDel !== 0 && sDel <= N) {
+        let xx = sDel;
+        let yy = xx - d;
+        while (xx < N && yy < M && a[a0 + xx] === b[b0 + yy]) {
+          xx++;
+          yy++;
+        }
+        vd[2 * d] = xx + 1;
+        if (xx >= N && yy >= M) {
+          done = true;
+          k = d;
+        }
       }
     }
     Vs.push(vd);
     if (done) break;
   }
   if (d > N + M) throw new Error('makefun-diff: the search ended without reaching both ends');
-  return backtrack(Vs, d, k, Vs[d][k + d], N, M);
+  return backtrack(Vs, d, k, Vs[d][k + d] - 1, N, M);
 }
 
 /**
  * Rebuild the runs from the stored V arrays, walking backwards from
- * (d, k, x). The forward choice is re-applied at every step with the same
+ * (d, k, X). The forward choice is re-applied at every step with the same
  * guards (a deletion must stay inside the old text, an insertion inside
  * the new one) and the same tie-break (deletion on a tie). Moves are
  * collected in reverse, then reversed and merged into maximal same-kind
  * runs.
  */
-function backtrack(Vs, d, k, x, N, M) {
+function backtrack(Vs, d, k, X, N, M) {
   // Moves in reverse order: 0 = keep, 1 = delete, 2 = insert.
   const rev = [];
   let cd = d;
   let ck = k;
-  let cx = x;
+  let cX = X;
   while (cd > 0) {
     const prev = Vs[cd - 1];
     const plen = prev.length;
     // Re-apply the forward choice at (cd, ck) from the stored d - 1 row.
-    let xDel = -2;
-    let xIns = -2;
+    let sDel = 0;
+    let sIns = 0;
     const ri = ck + cd - 2;
-    if (ri >= 0 && ri < plen) {
-      const rp = prev[ri];
-      if (rp !== -2 && rp + 1 < N) xDel = rp + 1;
-    }
+    if (ri >= 0 && ri < plen) sDel = prev[ri];
     const ai = ck + cd;
-    if (ai >= 0 && ai < plen) {
-      const ap = prev[ai];
-      if (ap !== -2 && ap - ck < M) xIns = ap;
-    }
+    if (ai >= 0 && ai < plen) sIns = prev[ai];
     // A candidate the forward pass refused for passing an end is refused
     // here too: without the guards a refused candidate could outrank the
     // stored winner and rebuild the wrong script.
-    const moveDel = xDel >= xIns;
-    const sx = moveDel ? xDel : xIns;
-    // Walk the snake backwards from (cx, cx - ck) to (sx, sx - ck).
-    while (cx > sx) {
+    const hasDel = sDel !== 0 && sDel <= N;
+    const hasIns = sIns !== 0 && sIns - ck <= M + 1;
+    const moveDel = hasDel && (!hasIns || sDel + 1 >= sIns);
+    const sX = moveDel ? sDel : sIns - 1;
+    // Walk the snake backwards from (cX, cX - ck) to (sX, sX - ck).
+    while (cX > sX) {
       rev.push(0);
-      cx--;
+      cX--;
     }
     rev.push(moveDel ? 1 : 2);
     // Step back to the predecessor's point after its snake.
-    cx = moveDel ? xDel - 1 : xIns;
+    cX = moveDel ? sDel - 1 : sIns - 1;
     ck = moveDel ? ck - 1 : ck + 1;
     cd--;
   }
-  // The d = 0 snake, from (-1, -1) to (cx, cx).
-  while (cx > -1) {
+  // The d = 0 snake, from (0, 0) to (cX, cX).
+  while (cX > 0) {
     rev.push(0);
-    cx--;
+    cX--;
   }
   // Reverse and merge into maximal runs.
   const runs = [];
