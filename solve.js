@@ -10,8 +10,10 @@
 // lines apart sharing a hunk, deletions before insertions in a run.
 //
 // Speed comes from three places, all inside the same exact rule:
-//   1. every distinct line is interned once to a small integer id, so the
-//      search compares integers instead of re-scanning strings;
+//   1. every line is reduced to a 32-bit hash of its exact bytes, so the
+//      search compares integers instead of re-scanning strings (the
+//      strings themselves are compared on a hash hit, so a collision
+//      can only cost one comparison, never a wrong answer);
 //   2. the search keeps only one Int32Array per edit distance d (the
 //      counted lines each diagonal reaches after its snake, stored as
 //      X + 1 so a fresh array's 0 already means "no path"), with no
@@ -31,44 +33,45 @@ function written(op, line) {
 }
 
 /**
- * Both texts interned to integer line ids. One shared id space, so the same
- * line in both texts is the same integer. Returns the id arrays, their
- * lengths, and the line string behind each id (for rendering the patch).
+ * Both texts as line-id arrays plus the line strings behind them. A line's
+ * id is a 32-bit FNV-1a hash of its exact bytes (newline included); the
+ * search compares ids first and the strings themselves on a hit, so a hash
+ * collision can only cost one string comparison, never a wrong answer.
+ * Hashing is one pass over the text's characters — far cheaper than
+ * interning every distinct line through a Map.
  */
+function hashLine(s) {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return h;
+}
+
 function intern(oldText, newText) {
-  const ids = new Map();
-  const byId = [];
-  let next = 0;
   const toIds = (text) => {
     const parts = text.split('\n');
     const last = parts.length - 1;
-    const out = new Int32Array(last + (parts[last] !== '' ? 1 : 0));
+    const n = last + (parts[last] !== '' ? 1 : 0);
+    const ids = new Int32Array(n);
+    const strs = new Array(n);
     let w = 0;
     for (let i = 0; i < last; i++) {
       const line = parts[i] + '\n';
-      let id = ids.get(line);
-      if (id === undefined) {
-        id = next++;
-        ids.set(line, id);
-        byId.push(line);
-      }
-      out[w++] = id;
+      strs[w] = line;
+      ids[w++] = hashLine(line);
     }
     if (parts[last] !== '') {
       const line = parts[last];
-      let id = ids.get(line);
-      if (id === undefined) {
-        id = next++;
-        ids.set(line, id);
-        byId.push(line);
-      }
-      out[w++] = id;
+      strs[w] = line;
+      ids[w++] = hashLine(line);
     }
-    return out;
+    return { ids, strs };
   };
   const a = toIds(oldText);
   const b = toIds(newText);
-  return { a, b, byId, n: a.length, m: b.length };
+  return { a: a.ids, sa: a.strs, b: b.ids, sb: b.strs, n: a.ids.length, m: b.ids.length };
 }
 
 /**
@@ -84,7 +87,7 @@ function intern(oldText, newText) {
  * the insertion source of k - 2 — so it is carried forward and only one
  * row value is read per diagonal.
  */
-function myersRuns(a, b, a0, a1, b0, b1) {
+function myersRuns(a, sa, b, sb, a0, a1, b0, b1) {
   const N = a1 - a0;
   const M = b1 - b0;
   if (N === 0 && M === 0) return [];
@@ -92,7 +95,7 @@ function myersRuns(a, b, a0, a1, b0, b1) {
   const v0 = new Int32Array(1);
   let X = 0;
   let Y = 0;
-  while (X < N && Y < M && a[a0 + X] === b[b0 + Y]) {
+  while (X < N && Y < M && a[a0 + X] === b[b0 + Y] && sa[a0 + X] === sb[b0 + Y]) {
     X++;
     Y++;
   }
@@ -112,7 +115,7 @@ function myersRuns(a, b, a0, a1, b0, b1) {
       if (sIns !== 0 && sIns + d <= M + 1) {
         let xx = sIns - 1;
         let yy = xx + d;
-        while (xx < N && yy < M && a[a0 + xx] === b[b0 + yy]) {
+        while (xx < N && yy < M && a[a0 + xx] === b[b0 + yy] && sa[a0 + xx] === sb[b0 + yy]) {
           xx++;
           yy++;
         }
@@ -127,6 +130,7 @@ function myersRuns(a, b, a0, a1, b0, b1) {
     let rp = prev[0];
     let ap = prev[2];
     let ai = 2;
+    let wi = 2;
     for (k = -d + 2; k <= d - 2; k += 2) {
       // Deletion: one old line past diagonal k - 1's point. Insertion:
       // one new line past diagonal k + 1's point. Deletion wins a tie.
@@ -136,17 +140,18 @@ function myersRuns(a, b, a0, a1, b0, b1) {
         rp = ap;
         ai += 2;
         ap = ai < plen ? prev[ai] : 0;
+        wi += 2;
         continue;
       }
       let xx;
       if (hasDel && (!hasIns || rp + 1 >= ap)) xx = rp;
       else xx = ap - 1;
       let yy = xx - k;
-      while (xx < N && yy < M && a[a0 + xx] === b[b0 + yy]) {
+      while (xx < N && yy < M && a[a0 + xx] === b[b0 + yy] && sa[a0 + xx] === sb[b0 + yy]) {
         xx++;
         yy++;
       }
-      vd[k + d] = xx + 1;
+      vd[wi] = xx + 1;
       if (xx >= N && yy >= M) {
         done = true;
         break;
@@ -154,6 +159,7 @@ function myersRuns(a, b, a0, a1, b0, b1) {
       rp = ap;
       ai += 2;
       ap = ai < plen ? prev[ai] : 0;
+      wi += 2;
     }
     if (!done) {
       // k = d: only a deletion, from diagonal d - 1's point prev[2d - 2].
@@ -161,7 +167,7 @@ function myersRuns(a, b, a0, a1, b0, b1) {
       if (sDel !== 0 && sDel <= N) {
         let xx = sDel;
         let yy = xx - d;
-        while (xx < N && yy < M && a[a0 + xx] === b[b0 + yy]) {
+        while (xx < N && yy < M && a[a0 + xx] === b[b0 + yy] && sa[a0 + xx] === sb[b0 + yy]) {
           xx++;
           yy++;
         }
@@ -242,15 +248,15 @@ export function run(input) {
   if (input === null || typeof input !== 'object' || typeof input.old !== 'string' || typeof input.new !== 'string') {
     throw new TypeError('makefun-diff: the input is { old, new }, two strings');
   }
-  const { a, b, byId, n, m } = intern(input.old, input.new);
+  const { a, sa, b, sb, n, m } = intern(input.old, input.new);
   // The common prefix, then the common suffix of what is left.
   let prefix = 0;
-  while (prefix < n && prefix < m && a[prefix] === b[prefix]) prefix++;
+  while (prefix < n && prefix < m && a[prefix] === b[prefix] && sa[prefix] === sb[prefix]) prefix++;
   let suffix = 0;
-  while (suffix < n - prefix && suffix < m - prefix && a[n - 1 - suffix] === b[m - 1 - suffix]) suffix++;
+  while (suffix < n - prefix && suffix < m - prefix && a[n - 1 - suffix] === b[m - 1 - suffix] && sa[n - 1 - suffix] === sb[m - 1 - suffix]) suffix++;
   const runs = [];
   if (prefix > 0) runs.push({ kind: KEEP, count: prefix });
-  runs.push(...myersRuns(a, b, prefix, n - suffix, prefix, m - suffix));
+  runs.push(...myersRuns(a, sa, b, sb, prefix, n - suffix, prefix, m - suffix));
   if (suffix > 0) runs.push({ kind: KEEP, count: suffix });
 
   // The change runs: each a stretch of deletions and insertions between two kept lines, at old line o and new line p.
@@ -301,12 +307,12 @@ export function run(input) {
     out.push(`@ ${oldStart + 1} ${oldEnd - oldStart} ${newStart + 1} ${newEnd - newStart}\n`);
     let at = oldStart;
     for (const c of h) {
-      for (; at < c.o; at++) out.push(written(KEEP, byId[a[at]]));
-      for (let i = 0; i < c.dels; i++) out.push(written(DELETE, byId[a[c.o + i]]));
-      for (let i = 0; i < c.ins; i++) out.push(written(INSERT, byId[b[c.p + i]]));
+      for (; at < c.o; at++) out.push(written(KEEP, sa[at]));
+      for (let i = 0; i < c.dels; i++) out.push(written(DELETE, sa[c.o + i]));
+      for (let i = 0; i < c.ins; i++) out.push(written(INSERT, sb[c.p + i]));
       at = c.o + c.dels;
     }
-    for (; at < oldEnd; at++) out.push(written(KEEP, byId[a[at]]));
+    for (; at < oldEnd; at++) out.push(written(KEEP, sa[at]));
   }
   return out.join('');
 }
